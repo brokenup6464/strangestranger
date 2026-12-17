@@ -1,0 +1,15 @@
+{
+  "name": "strange-stranger-ws",
+  "version": "1.0.0",
+  "description": "Zero-persistence native WebSocket server for Strange Stranger",
+  "main": "server.js",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}

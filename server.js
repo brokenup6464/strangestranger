@@ -1,6 +1,6 @@
 /* ==========================================================
    Strange Stranger — Zero-Persistence Native WebSocket Server
-   RAM-Only FIFO Queue • Signed Report Tokens • Game Relay
+   RAM-Only Queue • Reactions • Replies • Seen • Device Bans
    ========================================================== */
 
 const http = require('http');
@@ -19,24 +19,109 @@ const REPORT_GRACE_MS = 120000;
 // Must match public_html/strangestranger/api/config.php in production
 const MODERATION_SALT = process.env.SS_MODERATION_SALT || '4b3a8a93e2d4c32b424dde397ec0c73e31e83549509d05cb';
 const MODERATION_SECRET = process.env.SS_MODERATION_SECRET || '467353d7e58d69bb41a34648a28a05410c3557acbe46b61bc20ed27f13a17cb';
-const REPORT_TOKEN_TTL_SEC = 1800; // Matches 30-min SQLite report window
+const REPORT_TOKEN_TTL_SEC = 1800;
 const RAM_REPORT_THRESHOLD = 3;
 const RAM_REPORT_WINDOW_MS = 30 * 60 * 1000;
 const RAM_BAN_DURATION_MS = 20 * 60 * 1000;
 
+const STRIKE_LIMIT = 5;
+const STRIKE_WINDOW_MS = 30 * 60 * 1000;
+const DEVICE_BAN_DURATION_MS = 30 * 60 * 1000;
+
 const TRUST_PROXY = process.env.SS_TRUST_PROXY === 'true';
 
-// Optional comma-separated origins, e.g. "https://strangestranger.jinnurain.xyz"
 const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || '')
   .split(',')
   .map((s) => s.trim())
   .filter(Boolean);
 
+const ALLOWED_REACTIONS = new Set(['❤️', '😂', '😮', '😢', '👍', '🔥']);
+
+// Link, shortener, adult, gambling & obfuscation patterns
+const BAD_LINK_REGEX = /(?:bit\.ly|tinyurl\.com|t\.co|goo\.gl|cutt\.ly|rb\.gy|is\.gd|shorturl\.at|t\.me|telegram\.me|wa\.me|chat\.whatsapp\.com|discord\.gg|discordapp\.com\/invite|grabify|iplogger|blasze|pornhub|xvideos|xnxx|onlyfans|xhamster|redtube|youporn|1xbet|melbet|bet365|betway|mostbet|javascript:|data:text\/html)/i;
+const BAD_TLD_REGEX = /(?:https?:\/\/|www\.|\b)[a-z0-9-]{2,}\.(?:tk|ml|ga|cf|gq|xyz|top|click|loan|porn|xxx|sex|adult|bet|casino)(?:\/\S*|\b)/i;
+const IP_URL_REGEX = /(?:https?:\/\/|www\.)\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?/i;
+const ANY_LINK_REGEX = /(?:https?:\/\/|www\.|t\.me\/|wa\.me\/|discord\.gg\/|[a-z0-9-]+\.(?:com|net|org|xyz|top|tk|ml|ga|cf|bd|io|me|co|in|info|app|dev)(?:\/\S*)?)/i;
+const BD_PHONE_REGEX = /(?:\+?880|0)1[3-9][\s.-]?\d{2}[\s.-]?\d{6}\b/;
+
+const LATIN_EXACT_WORDS = new Set([
+  'fuck', 'fucker', 'fucking', 'fck', 'fuk', 'fack', 'fvck', 'phuck', 'shit', 'shits', 'bullshit',
+  'bitch', 'bitches', 'asshole', 'assholes', 'bastard', 'bastards',
+  'dick', 'dicks', 'pussy', 'cunt', 'cunts', 'whore', 'whores',
+  'slut', 'sluts', 'rape', 'raped', 'rapist',
+  'madarchod', 'maderchod', 'mc', 'bc', 'banchod', 'behenchod',
+  'chud', 'choda', 'chuda', 'chudi', 'chudai', 'magi', 'khanki',
+  'harami', 'haramjada', 'kuttarbaccha', 'kuttar', 'suorer', 'shuorer',
+  'bokachoda', 'bokaachoda', 'bara', 'baal', 'bal', 'gandu', 'randi', 'sala', 'shala'
+]);
+const LATIN_SUBSTRING_STEMS = [
+  'fuck', 'bullshit', 'bitch', 'asshole', 'bastard', 'pussy', 'whore',
+  'madarchod', 'maderchod', 'banchod', 'behenchod', 'chudai', 'khanki',
+  'harami', 'haramjada', 'kuttarbaccha', 'bokachoda', 'bokaachoda', 'gandu', 'randi'
+];
+const BANGLA_BAD_WORDS = [
+  'মাগি', 'খানকি', 'চুদ', 'চোদা', 'চুদাই', 'মাদারচোদ', 'বাইনচোদ',
+  'বোকাচোদা', 'হারামি', 'হারামজাদা', 'কুত্তার বাচ্চা', 'শুয়োরের বাচ্চা', 'গান্ডু', 'রান্ডি'
+];
+
 const waitingQueue = new Set();
 const ramReports = new Map(); // targetIpHash -> Map(reporterIpHash -> timestamp)
-const ramBans = new Map();    // ipHash -> { until, reason }
-const stats = { matches: 0, messagesRelayed: 0, gamesRelayed: 0, reports: 0 };
+const ramBans = new Map();    // ipHash or "dev:<deviceHash>" -> { until, reason }
+const ramStrikes = new Map(); // key -> { count, firstAt }
+const stats = { matches: 0, messagesRelayed: 0, gamesRelayed: 0, reactionsRelayed: 0, reports: 0, blockedLinks: 0, deviceBans: 0 };
 let onlineBroadcastTimer = null;
+
+function normalizeForLinkCheck(text) {
+  return String(text || '')
+    .toLowerCase()
+    .replace(/hxxps?:\/\//g, 'http://')
+    .replace(/\s*(?:\[dot\]|\(dot\)|\{dot\}|\[.\])\s*/g, '.')
+    .replace(/\s*\.\s*/g, '.');
+}
+
+function containsBadLink(text) {
+  const norm = normalizeForLinkCheck(text);
+  return BAD_LINK_REGEX.test(norm) || BAD_TLD_REGEX.test(norm) || IP_URL_REGEX.test(norm);
+}
+
+function containsAnyLinkOrPhone(text) {
+  const norm = normalizeForLinkCheck(text);
+  return ANY_LINK_REGEX.test(norm) || BD_PHONE_REGEX.test(text);
+}
+
+function normalizeLatinToken(word) {
+  return word
+    .toLowerCase()
+    .replace(/[@4]/g, 'a')
+    .replace(/[3]/g, 'e')
+    .replace(/[1!|]/g, 'i')
+    .replace(/[0]/g, 'o')
+    .replace(/[$5]/g, 's')
+    .replace(/[7]/g, 't')
+    .replace(/[^a-z]/g, '');
+}
+
+function containsProfanity(text) {
+  if (!text) return false;
+  for (const bw of BANGLA_BAD_WORDS) {
+    if (text.includes(bw)) return true;
+  }
+  const tokens = text.match(/[A-Za-z0-9@!$*._-]+/g) || [];
+  for (const raw of tokens) {
+    const norm = normalizeLatinToken(raw);
+    if (!norm || norm.length < 2) continue;
+    if (norm.length <= 2 && /\./.test(raw)) continue;
+    if (LATIN_EXACT_WORDS.has(norm)) return true;
+    const collapsed = norm.replace(/(.)\1+/g, '$1');
+    if (LATIN_EXACT_WORDS.has(collapsed)) return true;
+    if (norm.length >= 5) {
+      for (const stem of LATIN_SUBSTRING_STEMS) {
+        if (norm.includes(stem) || collapsed.includes(stem)) return true;
+      }
+    }
+  }
+  return false;
+}
 
 function normalizeIp(ip) {
   return String(ip || '').trim().replace(/^::ffff:/i, '');
@@ -49,7 +134,6 @@ function isLoopbackIp(ip) {
 
 function getClientIp(req) {
   const remote = normalizeIp((req.socket && req.socket.remoteAddress) || '0.0.0.0');
-  // Trust forwarded headers only behind a trusted proxy or local Apache/Nginx reverse proxy
   if (TRUST_PROXY || isLoopbackIp(remote)) {
     const cfIp = req.headers['cf-connecting-ip'];
     if (typeof cfIp === 'string' && cfIp.trim()) return normalizeIp(cfIp);
@@ -63,32 +147,101 @@ function hashIp(ip) {
   return crypto.createHash('sha256').update(`${MODERATION_SALT}:${normalizeIp(ip)}`).digest('hex');
 }
 
+function hashDevice(deviceId) {
+  const clean = String(deviceId || '').replace(/[^a-zA-Z0-9_-]/g, '');
+  if (clean.length < 12) return '';
+  return crypto.createHash('sha256').update(`${MODERATION_SALT}:dev:${clean}`).digest('hex');
+}
+
 function base64url(buf) {
   return Buffer.from(buf).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
 }
 
-function createReportToken(targetIpHash, reporterIpHash) {
-  const payload = {
-    target: targetIpHash,
-    reporter: reporterIpHash,
-    exp: Math.floor(Date.now() / 1000) + REPORT_TOKEN_TTL_SEC
-  };
+function signToken(payload) {
   const payloadB64 = base64url(JSON.stringify(payload));
   const sig = crypto.createHmac('sha256', MODERATION_SECRET).update(payloadB64).digest();
   return `${payloadB64}.${base64url(sig)}`;
 }
 
-function getActiveRamBan(ipHash) {
-  const entry = ramBans.get(ipHash);
-  if (!entry) return null;
-  if (Date.now() >= entry.until) {
-    ramBans.delete(ipHash);
-    return null;
-  }
-  return entry;
+function createReportToken(targetIpHash, reporterIpHash) {
+  return signToken({
+    target: targetIpHash,
+    reporter: reporterIpHash,
+    exp: Math.floor(Date.now() / 1000) + REPORT_TOKEN_TTL_SEC
+  });
 }
 
-function recordRamReport(targetIpHash, reporterIpHash, reason) {
+function createDeviceBanToken(ipHash, deviceHash, reason) {
+  return signToken({
+    type: 'device_ban',
+    ipHash,
+    deviceHash,
+    reason,
+    duration: Math.floor(DEVICE_BAN_DURATION_MS / 1000),
+    exp: Math.floor(Date.now() / 1000) + Math.floor(DEVICE_BAN_DURATION_MS / 1000)
+  });
+}
+
+function getActiveBanForKeys(keys) {
+  const now = Date.now();
+  for (const key of keys) {
+    if (!key) continue;
+    const entry = ramBans.get(key);
+    if (!entry) continue;
+    if (now >= entry.until) {
+      ramBans.delete(key);
+      continue;
+    }
+    return entry;
+  }
+  return null;
+}
+
+function getSocketBan(ws) {
+  const keys = [ws.ipHash];
+  if (ws.deviceHash) keys.push(`dev:${ws.deviceHash}`);
+  return getActiveBanForKeys(keys);
+}
+
+function recordStrike(ws, reason) {
+  const now = Date.now();
+  const keys = [ws.ipHash];
+  if (ws.deviceHash) keys.push(`dev:${ws.deviceHash}`);
+
+  let maxCount = 0;
+  for (const key of keys) {
+    let entry = ramStrikes.get(key);
+    if (!entry || (now - entry.firstAt) > STRIKE_WINDOW_MS) {
+      entry = { count: 0, firstAt: now };
+    }
+    entry.count += 1;
+    ramStrikes.set(key, entry);
+    if (entry.count > maxCount) maxCount = entry.count;
+  }
+
+  if (maxCount >= STRIKE_LIMIT) {
+    const until = now + DEVICE_BAN_DURATION_MS;
+    for (const key of keys) {
+      ramBans.set(key, { until, reason });
+      ramStrikes.delete(key);
+    }
+    stats.deviceBans += 1;
+    const deviceBanToken = createDeviceBanToken(ws.ipHash, ws.deviceHash || '', reason);
+    removeFromQueue(ws);
+    endChat(ws, true);
+    sendJSON(ws, {
+      t: 'banned',
+      reason,
+      remainingSeconds: Math.ceil(DEVICE_BAN_DURATION_MS / 1000),
+      deviceBanToken
+    });
+    return { banned: true, strikes: maxCount };
+  }
+
+  return { banned: false, strikes: maxCount };
+}
+
+function recordRamReport(targetIpHash, targetDeviceHash, reporterIpHash, reason) {
   if (!targetIpHash || !reporterIpHash || targetIpHash === reporterIpHash) return;
   const now = Date.now();
   let reporters = ramReports.get(targetIpHash);
@@ -103,10 +256,9 @@ function recordRamReport(targetIpHash, reporterIpHash, reason) {
   stats.reports += 1;
 
   if (reporters.size >= RAM_REPORT_THRESHOLD) {
-    ramBans.set(targetIpHash, {
-      until: now + RAM_BAN_DURATION_MS,
-      reason: reason || 'multiple reports'
-    });
+    const banData = { until: now + RAM_BAN_DURATION_MS, reason: reason || 'multiple reports' };
+    ramBans.set(targetIpHash, banData);
+    if (targetDeviceHash) ramBans.set(`dev:${targetDeviceHash}`, banData);
   }
 }
 
@@ -165,11 +317,13 @@ function endChat(ws, notifyPartner = true) {
 
   ws.lastPartnerId = partner.id;
   ws.lastPartnerIpHash = partner.ipHash;
+  ws.lastPartnerDeviceHash = partner.deviceHash || '';
   ws.lastPartnerReported = false;
   ws.lastLeftAt = now;
 
   partner.lastPartnerId = ws.id;
   partner.lastPartnerIpHash = ws.ipHash;
+  partner.lastPartnerDeviceHash = ws.deviceHash || '';
   partner.lastPartnerReported = false;
   partner.lastLeftAt = now;
 
@@ -221,6 +375,8 @@ function pairUsers(a, b) {
 
   a.partner = b;
   b.partner = a;
+  a.sessionMsgCount = 0;
+  b.sessionMsgCount = 0;
   stats.matches += 1;
 
   sendJSON(a, { t: 'matched', reportToken: createReportToken(b.ipHash, a.ipHash) });
@@ -238,7 +394,7 @@ function sendBanNotice(ws, ban) {
 function tryMatch(ws, allowRecentFallback = false) {
   if (ws.readyState !== WebSocket.OPEN || ws.partner) return;
 
-  const ban = getActiveRamBan(ws.ipHash);
+  const ban = getSocketBan(ws);
   if (ban) {
     removeFromQueue(ws);
     sendBanNotice(ws, ban);
@@ -254,7 +410,7 @@ function tryMatch(ws, allowRecentFallback = false) {
       continue;
     }
 
-    const candidateBan = getActiveRamBan(candidate.ipHash);
+    const candidateBan = getSocketBan(candidate);
     if (candidateBan) {
       removeFromQueue(candidate);
       sendBanNotice(candidate, candidateBan);
@@ -308,10 +464,13 @@ function allowGameBurst(ws) {
 wss.on('connection', (ws, req) => {
   ws.id = crypto.randomUUID();
   ws.ipHash = hashIp(getClientIp(req));
+  ws.deviceHash = '';
   ws.isAlive = true;
   ws.partner = null;
+  ws.sessionMsgCount = 0;
   ws.lastPartnerId = null;
   ws.lastPartnerIpHash = null;
+  ws.lastPartnerDeviceHash = '';
   ws.lastPartnerReported = false;
   ws.lastLeftAt = 0;
   ws.rematchTimer = null;
@@ -336,6 +495,18 @@ wss.on('connection', (ws, req) => {
     if (!data || typeof data.t !== 'string') return;
 
     switch (data.t) {
+      case 'hello':
+        if (typeof data.deviceId === 'string') {
+          ws.deviceHash = hashDevice(data.deviceId);
+          const ban = getSocketBan(ws);
+          if (ban) {
+            removeFromQueue(ws);
+            endChat(ws, true);
+            sendBanNotice(ws, ban);
+          }
+        }
+        break;
+
       case 'ping':
         sendJSON(ws, {
           t: 'pong',
@@ -362,7 +533,7 @@ wss.on('connection', (ws, req) => {
       case 'report': {
         const reason = typeof data.reason === 'string' ? data.reason : 'other';
         if (ws.partner) {
-          recordRamReport(ws.partner.ipHash, ws.ipHash, reason);
+          recordRamReport(ws.partner.ipHash, ws.partner.deviceHash, ws.ipHash, reason);
           removeFromQueue(ws);
           endChat(ws, true);
           ws.lastPartnerReported = true;
@@ -371,7 +542,7 @@ wss.on('connection', (ws, req) => {
           ws.lastPartnerIpHash &&
           (Date.now() - ws.lastLeftAt) < REPORT_GRACE_MS
         ) {
-          recordRamReport(ws.lastPartnerIpHash, ws.ipHash, reason);
+          recordRamReport(ws.lastPartnerIpHash, ws.lastPartnerDeviceHash, ws.ipHash, reason);
           ws.lastPartnerReported = true;
         }
         break;
@@ -391,13 +562,93 @@ wss.on('connection', (ws, req) => {
         if (!cleanText) return;
 
         if (!allowMessageBurst(ws)) {
-          sendJSON(ws, { t: 'rate_limit', message: 'Slow down a bit!' });
+          const floodRes = recordStrike(ws, 'spam flooding');
+          if (!floodRes.banned) {
+            sendJSON(ws, {
+              t: 'rate_limit',
+              message: `Slow down! (Warning ${floodRes.strikes}/${STRIKE_LIMIT})`
+            });
+          }
           return;
         }
 
+        if (containsBadLink(cleanText)) {
+          stats.blockedLinks += 1;
+          const linkRes = recordStrike(ws, 'unsafe link');
+          if (!linkRes.banned) {
+            sendJSON(ws, {
+              t: 'violation',
+              blocked: true,
+              reason: `Unsafe links are blocked. (${linkRes.strikes}/${STRIKE_LIMIT})`
+            });
+          }
+          return;
+        }
+
+        if (ws.sessionMsgCount < 3 && containsAnyLinkOrPhone(cleanText)) {
+          const earlyRes = recordStrike(ws, 'early spam link');
+          if (!earlyRes.banned) {
+            sendJSON(ws, {
+              t: 'violation',
+              blocked: true,
+              reason: `Links & phone numbers blocked in first 3 messages. (${earlyRes.strikes}/${STRIKE_LIMIT})`
+            });
+          }
+          return;
+        }
+
+        if (containsProfanity(cleanText)) {
+          const profRes = recordStrike(ws, 'abusive language');
+          if (profRes.banned) return;
+          if (profRes.strikes >= 2) {
+            sendJSON(ws, {
+              t: 'violation',
+              blocked: false,
+              reason: `Keep chat respectful — next faults ban this device. (${profRes.strikes}/${STRIKE_LIMIT})`
+            });
+          }
+        }
+
+        const outPayload = { t: 'msg', text: cleanText };
+        if (typeof data.id === 'string' && data.id.trim()) {
+          outPayload.id = data.id.trim().slice(0, 32);
+        }
+        if (data.replyTo && typeof data.replyTo === 'object' && !Array.isArray(data.replyTo)) {
+          const rText = typeof data.replyTo.text === 'string' ? data.replyTo.text.trim().slice(0, 140) : '';
+          if (rText) {
+            outPayload.replyTo = {
+              id: typeof data.replyTo.id === 'string' ? data.replyTo.id.trim().slice(0, 32) : '',
+              who: data.replyTo.who === 'me' ? 'stranger' : 'me',
+              text: rText
+            };
+          }
+        }
+
         // RAM-to-RAM relay — zero logging, zero storage
+        ws.sessionMsgCount += 1;
         stats.messagesRelayed += 1;
-        sendJSON(ws.partner, { t: 'msg', text: cleanText });
+        sendJSON(ws.partner, outPayload);
+        break;
+      }
+
+      case 'seen': {
+        if (!ws.partner || ws.partner.readyState !== WebSocket.OPEN) return;
+        if (typeof data.msgId !== 'string' || !data.msgId.trim()) return;
+        sendJSON(ws.partner, { t: 'seen', msgId: data.msgId.trim().slice(0, 32) });
+        break;
+      }
+
+      case 'react': {
+        if (!ws.partner || ws.partner.readyState !== WebSocket.OPEN) return;
+        if (typeof data.msgId !== 'string' || !data.msgId.trim()) return;
+        if (!ALLOWED_REACTIONS.has(data.emoji)) return;
+        if (!allowGameBurst(ws)) return;
+        stats.reactionsRelayed += 1;
+        sendJSON(ws.partner, {
+          t: 'react',
+          msgId: data.msgId.trim().slice(0, 32),
+          emoji: data.emoji
+        });
         break;
       }
 
@@ -442,11 +693,14 @@ const heartbeat = setInterval(() => {
   }
 }, HEARTBEAT_INTERVAL_MS);
 
-// Sweep expired RAM reports & bans every 10 minutes
+// Sweep expired RAM reports, strikes & bans every 10 minutes
 const moderationSweep = setInterval(() => {
   const now = Date.now();
-  for (const [ipHash, ban] of ramBans.entries()) {
-    if (now >= ban.until) ramBans.delete(ipHash);
+  for (const [key, ban] of ramBans.entries()) {
+    if (now >= ban.until) ramBans.delete(key);
+  }
+  for (const [key, s] of ramStrikes.entries()) {
+    if (now - s.firstAt > STRIKE_WINDOW_MS) ramStrikes.delete(key);
   }
   for (const [targetHash, reporters] of ramReports.entries()) {
     for (const [rHash, ts] of reporters.entries()) {

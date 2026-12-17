@@ -89,6 +89,31 @@ function containsAnyLinkOrPhone(text) {
   return ANY_LINK_REGEX.test(norm) || BD_PHONE_REGEX.test(text);
 }
 
+function maskLinksAndPhones(text) {
+  if (!text) return '';
+  let out = String(text).replace(
+    /((?:https?:\/\/|www\.)[^\s]+|\b[a-z0-9-]{2,}\.(?:com|net|org|xyz|top|tk|ml|ga|cf|bd|io|me|co|in|info|app|dev)(?:\/[^\s]*)?)/gi,
+    (url) => {
+      const m = url.match(/^(https?:\/\/|www\.)?([^/?#]+)(.*)$/i);
+      if (!m) return '***';
+      const prefix = m[1] || '';
+      const host = m[2] || '';
+      const rest = m[3] || '';
+      const dotIdx = host.lastIndexOf('.');
+      const name = dotIdx > 0 ? host.slice(0, dotIdx) : host;
+      const tld = dotIdx > 0 ? host.slice(dotIdx) : '';
+      const maskedName = name.length > 2 ? `${name.slice(0, 2)}***` : '***';
+      const maskedRest = rest && rest.length > 1 ? '/***' : '';
+      return `${prefix}${maskedName}${tld}${maskedRest}`;
+    }
+  );
+  out = out.replace(/(?:\+?880|0)1[3-9][\s.-]?\d{2}[\s.-]?\d{6}\b/g, (num) => {
+    const clean = num.trim();
+    return clean.length > 6 ? `${clean.slice(0, 3)}***${clean.slice(-3)}` : '***';
+  });
+  return out;
+}
+
 function normalizeLatinToken(word) {
   return word
     .toLowerCase()
@@ -127,14 +152,20 @@ function normalizeIp(ip) {
   return String(ip || '').trim().replace(/^::ffff:/i, '');
 }
 
-function isLoopbackIp(ip) {
+function isTrustedProxyIp(ip) {
   const clean = normalizeIp(ip);
-  return clean === '127.0.0.1' || clean === '::1';
+  if (!clean) return false;
+  if (clean === '127.0.0.1' || clean === '::1') return true;
+  if (clean.startsWith('10.') || clean.startsWith('192.168.')) return true;
+  if (/^172\.(1[6-9]|2\d|3[01])\./.test(clean)) return true;
+  if (/^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(clean)) return true;
+  if (/^(?:fc|fd|fe80)/i.test(clean)) return true;
+  return false;
 }
 
 function getClientIp(req) {
   const remote = normalizeIp((req.socket && req.socket.remoteAddress) || '0.0.0.0');
-  if (TRUST_PROXY || isLoopbackIp(remote)) {
+  if (TRUST_PROXY || isTrustedProxyIp(remote)) {
     const cfIp = req.headers['cf-connecting-ip'];
     if (typeof cfIp === 'string' && cfIp.trim()) return normalizeIp(cfIp);
     const xff = req.headers['x-forwarded-for'];
@@ -205,28 +236,22 @@ function getSocketBan(ws) {
 
 function recordStrike(ws, reason) {
   const now = Date.now();
-  const keys = [ws.ipHash];
-  if (ws.deviceHash) keys.push(`dev:${ws.deviceHash}`);
+  // Scope boundary strikes to deviceHash so another user on the same Wi-Fi/NAT is never banned
+  const key = ws.deviceHash ? `dev:${ws.deviceHash}` : ws.ipHash;
 
-  let maxCount = 0;
-  for (const key of keys) {
-    let entry = ramStrikes.get(key);
-    if (!entry || (now - entry.firstAt) > STRIKE_WINDOW_MS) {
-      entry = { count: 0, firstAt: now };
-    }
-    entry.count += 1;
-    ramStrikes.set(key, entry);
-    if (entry.count > maxCount) maxCount = entry.count;
+  let entry = ramStrikes.get(key);
+  if (!entry || (now - entry.firstAt) > STRIKE_WINDOW_MS) {
+    entry = { count: 0, firstAt: now };
   }
+  entry.count += 1;
+  ramStrikes.set(key, entry);
 
-  if (maxCount >= STRIKE_LIMIT) {
+  if (entry.count >= STRIKE_LIMIT) {
     const until = now + DEVICE_BAN_DURATION_MS;
-    for (const key of keys) {
-      ramBans.set(key, { until, reason });
-      ramStrikes.delete(key);
-    }
+    ramBans.set(key, { until, reason });
+    ramStrikes.delete(key);
     stats.deviceBans += 1;
-    const deviceBanToken = createDeviceBanToken(ws.ipHash, ws.deviceHash || '', reason);
+    const deviceBanToken = createDeviceBanToken('', ws.deviceHash || '', reason);
     removeFromQueue(ws);
     endChat(ws, true);
     sendJSON(ws, {
@@ -235,10 +260,10 @@ function recordStrike(ws, reason) {
       remainingSeconds: Math.ceil(DEVICE_BAN_DURATION_MS / 1000),
       deviceBanToken
     });
-    return { banned: true, strikes: maxCount };
+    return { banned: true, strikes: entry.count };
   }
 
-  return { banned: false, strikes: maxCount };
+  return { banned: false, strikes: entry.count };
 }
 
 function recordRamReport(targetIpHash, targetDeviceHash, reporterIpHash, reason) {
@@ -600,16 +625,23 @@ wss.on('connection', (ws, req) => {
         if (containsProfanity(cleanText)) {
           const profRes = recordStrike(ws, 'abusive language');
           if (profRes.banned) return;
-          if (profRes.strikes >= 2) {
+          if (profRes.strikes === 2 || profRes.strikes === 3) {
             sendJSON(ws, {
               t: 'violation',
               blocked: false,
-              reason: `Keep chat respectful — next faults ban this device. (${profRes.strikes}/${STRIKE_LIMIT})`
+              reason: `Warning (${profRes.strikes}/${STRIKE_LIMIT}): Avoid bad words.`
+            });
+          } else if (profRes.strikes === STRIKE_LIMIT - 1) {
+            sendJSON(ws, {
+              t: 'violation',
+              blocked: false,
+              reason: `Final warning (${profRes.strikes}/${STRIKE_LIMIT}): 1 more fault bans your device for 30 min!`
             });
           }
         }
 
-        const outPayload = { t: 'msg', text: cleanText };
+        const safeRelayedText = maskLinksAndPhones(cleanText);
+        const outPayload = { t: 'msg', text: safeRelayedText };
         if (typeof data.id === 'string' && data.id.trim()) {
           outPayload.id = data.id.trim().slice(0, 32);
         }

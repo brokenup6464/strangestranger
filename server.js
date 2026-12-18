@@ -39,9 +39,9 @@ const ALLOWED_REACTIONS = new Set(['❤️', '😂', '😮', '😢', '👍', '�
 
 // Link, shortener, adult, gambling & obfuscation patterns
 const BAD_LINK_REGEX = /(?:bit\.ly|tinyurl\.com|t\.co|goo\.gl|cutt\.ly|rb\.gy|is\.gd|shorturl\.at|t\.me|telegram\.me|wa\.me|chat\.whatsapp\.com|discord\.gg|discordapp\.com\/invite|grabify|iplogger|blasze|pornhub|xvideos|xnxx|onlyfans|xhamster|redtube|youporn|1xbet|melbet|bet365|betway|mostbet|javascript:|data:text\/html)/i;
-const BAD_TLD_REGEX = /(?:https?:\/\/|www\.|\b)[a-z0-9-]{2,}\.(?:tk|ml|ga|cf|gq|xyz|top|click|loan|porn|xxx|sex|adult|bet|casino)(?:\/\S*|\b)/i;
-const IP_URL_REGEX = /(?:https?:\/\/|www\.)\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?/i;
-const ANY_LINK_REGEX = /(?:https?:\/\/|www\.|t\.me\/|wa\.me\/|discord\.gg\/|[a-z0-9-]+\.(?:com|net|org|xyz|top|tk|ml|ga|cf|bd|io|me|co|in|info|app|dev)(?:\/\S*)?)/i;
+const BAD_TLD_REGEX = /(?:https?:\/\/|www\.|\b)[a-z0-9-]{2,}\.(?:tk|ml|ga|cf|gq|xyz|top|click|loan|porn|xxx|sex|adult|bet|casino)(?=$|[\s/?#!,;:'")\]])/i;
+const IP_URL_REGEX = /(?:https?:\/\/|www\.)\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?(?=$|[\s/?#!,;:'")\]])/i;
+const ANY_LINK_REGEX = /(?:https?:\/\/|www\.|t\.me\/|wa\.me\/|discord\.gg\/|\b[a-z0-9-]{2,}\.(?:com|net|org|xyz|top|tk|ml|ga|cf|bd|io|me|co|in|info|app|dev)(?=$|[\s/?#!,;:'")\]])(?:\/\S*)?)/i;
 const BD_PHONE_REGEX = /(?:\+?880|0)1[3-9][\s.-]?\d{2}[\s.-]?\d{6}\b/;
 
 const LATIN_EXACT_WORDS = new Set([
@@ -76,7 +76,7 @@ function normalizeForLinkCheck(text) {
     .toLowerCase()
     .replace(/hxxps?:\/\//g, 'http://')
     .replace(/\s*(?:\[dot\]|\(dot\)|\{dot\}|\[.\])\s*/g, '.')
-    .replace(/\s*\.\s*/g, '.');
+    .replace(/\b(bit|t|wa)\s+\.\s*(ly|me)\b/g, '$1.$2');
 }
 
 function containsBadLink(text) {
@@ -92,7 +92,7 @@ function containsAnyLinkOrPhone(text) {
 function maskLinksAndPhones(text) {
   if (!text) return '';
   let out = String(text).replace(
-    /((?:https?:\/\/|www\.)[^\s]+|\b[a-z0-9-]{2,}\.(?:com|net|org|xyz|top|tk|ml|ga|cf|bd|io|me|co|in|info|app|dev)(?:\/[^\s]*)?)/gi,
+    /((?:https?:\/\/|www\.)[^\s]+|\b[a-z0-9-]{2,}\.(?:com|net|org|xyz|top|tk|ml|ga|cf|bd|io|me|co|in|info|app|dev)(?=$|[\s/?#!,;:'")\]])(?:\/[^\s]*)?)/gi,
     (url) => {
       const m = url.match(/^(https?:\/\/|www\.)?([^/?#]+)(.*)$/i);
       if (!m) return '***';
@@ -126,6 +126,8 @@ function normalizeLatinToken(word) {
     .replace(/[^a-z]/g, '');
 }
 
+const PROFANITY_ALLOW_WORDS = new Set(['brandish', 'brandished', 'brandishing', 'standish']);
+
 function containsProfanity(text) {
   if (!text) return false;
   for (const bw of BANGLA_BAD_WORDS) {
@@ -136,9 +138,10 @@ function containsProfanity(text) {
     const norm = normalizeLatinToken(raw);
     if (!norm || norm.length < 2) continue;
     if (norm.length <= 2 && /\./.test(raw)) continue;
-    if (LATIN_EXACT_WORDS.has(norm)) return true;
+    if (PROFANITY_ALLOW_WORDS.has(norm)) continue;
+    if (LATIN_EXACT_WORDS.has(norm) || /^b+a{2,}l+$/.test(norm)) return true;
     const collapsed = norm.replace(/(.)\1+/g, '$1');
-    if (LATIN_EXACT_WORDS.has(collapsed)) return true;
+    if (collapsed.length >= 4 && LATIN_EXACT_WORDS.has(collapsed)) return true;
     if (norm.length >= 5) {
       for (const stem of LATIN_SUBSTRING_STEMS) {
         if (norm.includes(stem) || collapsed.includes(stem)) return true;
@@ -251,7 +254,7 @@ function recordStrike(ws, reason) {
     ramBans.set(key, { until, reason });
     ramStrikes.delete(key);
     stats.deviceBans += 1;
-    const deviceBanToken = createDeviceBanToken('', ws.deviceHash || '', reason);
+    const deviceBanToken = createDeviceBanToken(ws.deviceHash ? '' : ws.ipHash, ws.deviceHash || '', reason);
     removeFromQueue(ws);
     endChat(ws, true);
     sendJSON(ws, {
@@ -288,7 +291,7 @@ function recordRamReport(targetIpHash, targetDeviceHash, reporterIpHash, reason)
 }
 
 const server = http.createServer((req, res) => {
-  const reqPath = (req.url || '/').split('?')[0];
+  const reqPath = '/' + (req.url || '/').split('?')[0].replace(/^\/+|\/+$/g, '');
   if (reqPath === '/health') {
     res.writeHead(200, {
       'Content-Type': 'application/json',
@@ -651,7 +654,7 @@ wss.on('connection', (ws, req) => {
             outPayload.replyTo = {
               id: typeof data.replyTo.id === 'string' ? data.replyTo.id.trim().slice(0, 32) : '',
               who: data.replyTo.who === 'me' ? 'stranger' : 'me',
-              text: rText
+              text: maskLinksAndPhones(rText)
             };
           }
         }
